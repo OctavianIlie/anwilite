@@ -4,6 +4,7 @@ mod ipc;
 mod keybindings;
 mod layout;
 mod mode_status;
+mod screenshot;
 mod window;
 mod workspace;
 
@@ -1210,6 +1211,26 @@ pub fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
     let mut window_ids: ipc::IdMap<WlSurface> = ipc::IdMap::new();
     let mut config_generation: u64 = 0;
 
+    // Lesson 41: at most one screenshot in flight. The PNG is written on a
+    // worker thread, which reports back through this channel; the channel
+    // also wakes the event loop so the IPC reply goes out immediately.
+    let mut screenshot_request: Option<screenshot::Request> = None;
+    let screenshots_done: Rc<RefCell<Vec<screenshot::Finished>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let (screenshot_sender, screenshot_channel) =
+        calloop::channel::channel::<screenshot::Finished>();
+    {
+        let done = Rc::clone(&screenshots_done);
+        event_loop
+            .handle()
+            .insert_source(screenshot_channel, move |event, _, _| {
+                if let calloop::channel::Event::Msg(finished) = event {
+                    done.borrow_mut().push(finished);
+                }
+            })
+            .map_err(|error| error.error)?;
+    }
+
     let mut pending_clients = Vec::new();
     let mut clients = Vec::new();
 
@@ -1733,6 +1754,15 @@ pub fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
 
                                     WorkspaceCommand::ToggleShowDesktop => {
                                         state.windows.toggle_show_desktop()
+                                    }
+
+                                    WorkspaceCommand::Screenshot => {
+                                        if screenshot_request.is_none() {
+                                            screenshot_request =
+                                                Some(screenshot::Request { reply_to: None });
+                                            state.needs_redraw = true;
+                                        }
+                                        false
                                     }
                                 };
 
@@ -2303,6 +2333,22 @@ pub fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
 
         // Lesson 38: IPC requests run here, after Wayland dispatch and focus
         // recovery, and take the same focus path as keyboard shortcuts.
+        // Lesson 41: report screenshots the worker thread has finished.
+        let finished_screenshots: Vec<screenshot::Finished> =
+            screenshots_done.borrow_mut().drain(..).collect();
+        for finished in finished_screenshots {
+            match &finished.result {
+                Ok(path) => println!("Anwilite screenshot: saved {}", path.display()),
+                Err(error) => eprintln!("Anwilite screenshot: {error}"),
+            }
+            if let Some(client) = finished.reply_to {
+                ipc_server.reply_with_path(
+                    client,
+                    finished.result.map(|path| path.display().to_string()),
+                );
+            }
+        }
+
         let ipc_handle = event_loop.handle();
         for (client, command) in ipc_server.poll(&ipc_handle) {
             // Set by `focus <id>`: the window to focus instead of the
@@ -2379,6 +2425,19 @@ pub fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
                             (Ok(()), false)
                         }
                         None => (Err(format!("no window with id {id}")), false),
+                    }
+                }
+                ipc::IpcCommand::Screenshot => {
+                    if screenshot_request.is_some() {
+                        (Err("a screenshot is already being taken".into()), false)
+                    } else {
+                        // Answered later, once the file is written.
+                        screenshot_request = Some(screenshot::Request {
+                            reply_to: Some(client),
+                        });
+                        ipc_server.hold_open(client);
+                        state.needs_redraw = true;
+                        continue;
                     }
                 }
                 ipc::IpcCommand::ReloadConfig => {
@@ -2475,7 +2534,17 @@ pub fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
                 age_over_one_samples += 1;
             }
 
-            let submit_damage = {
+            // Lesson 41: a screenshot needs a completely redrawn frame, not
+            // a back buffer that was only partly updated from damage.
+            let capture_this_frame = screenshot_request.is_some();
+            let age = if capture_this_frame {
+                damage_tracker = OutputDamageTracker::new(size, 1.0, Transform::Flipped180);
+                0
+            } else {
+                age
+            };
+
+            let (submit_damage, captured) = {
                 let (renderer, mut framebuffer) = backend.bind().unwrap();
 
                 // Keyboard focus determines each window's border style.
@@ -2781,8 +2850,16 @@ pub fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
                     &elements,
                     [0.1, 0.0, 0.0, 1.0],
                 )?;
+                let damage = result.damage.cloned();
 
-                result.damage.cloned()
+                // Read the finished frame before it is submitted.
+                let captured = if capture_this_frame {
+                    Some(screenshot::capture(renderer, &framebuffer, size.w, size.h))
+                } else {
+                    None
+                };
+
+                (damage, captured)
             };
 
             // Submit only when the backbuffer actually changed.
@@ -2801,6 +2878,30 @@ pub fn run_winit() -> Result<(), Box<dyn std::error::Error>> {
                 frame_count += 1;
             } else {
                 skipped_no_damage += 1;
+            }
+
+            // Lesson 41: encode and write the PNG off the compositor thread.
+            if let Some(captured) = captured
+                && let Some(request) = screenshot_request.take()
+            {
+                match captured {
+                    Ok(image) => {
+                        println!(
+                            "Anwilite screenshot: captured {}x{}",
+                            image.width, image.height
+                        );
+                        let sender = screenshot_sender.clone();
+                        screenshot::spawn_save(image, request, move |finished| {
+                            let _ = sender.send(finished);
+                        });
+                    }
+                    Err(error) => {
+                        eprintln!("Anwilite screenshot: {error}");
+                        if let Some(client) = request.reply_to {
+                            ipc_server.reply_with_path(client, Err(error));
+                        }
+                    }
+                }
             }
 
             for window in state
@@ -3068,7 +3169,7 @@ mod xdg_popup_geometry_tests {
     }
 
     #[test]
-    fn popup_surface_origin_accounts_for_xdg_geometry_offset() {
+    fn popup_surface_origin_accounts_for_xdg_geometry_offset() {a
         let geometry = Rectangle::new((4, 6).into(), (200, 100).into());
         assert_eq!(
             popup_surface_origin((100, 50), (20, 40).into(), geometry),

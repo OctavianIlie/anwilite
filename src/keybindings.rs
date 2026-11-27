@@ -34,6 +34,8 @@ pub enum WorkspaceCommand {
     LaunchFileManager,
     LaunchMenu,
     ToggleShowDesktop,
+    // Lesson 41: save a PNG of the whole output.
+    Screenshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,6 +77,8 @@ fn key_from_name(name: &str) -> Option<u32> {
         "down" => Some(keysyms::KEY_Down),
         "space" => Some(keysyms::KEY_space),
         "tab" => Some(keysyms::KEY_Tab),
+        // Lesson 41: allows e.g. "Super+Print" on a native session.
+        "print" => Some(keysyms::KEY_Print),
         _ => None,
     }
 }
@@ -221,6 +225,8 @@ fn parse_action(spec: &BindingSpec) -> Result<WorkspaceCommand, String> {
 
         ("launch_menu", None) => Ok(Command::LaunchMenu),
         ("toggle_show_desktop", None) => Ok(Command::ToggleShowDesktop),
+        // Lesson 41.
+        ("screenshot", None) => Ok(Command::Screenshot),
 
         _ => Err(format!("unknown keybinding action '{}'", spec.action)),
     }
@@ -271,6 +277,9 @@ impl Default for KeyBindings {
             ("Space", Command::LaunchMenu),
             ("D", Command::ToggleShowDesktop),
             ("Shift+Q", Command::CloseWindow),
+            // Lesson 41: Ctrl+Alt+Shift+S is focus_down, so screenshots use
+            // P (Super+P / Ctrl+Alt+P).
+            ("P", Command::Screenshot),
         ];
 
         for (key, action) in defaults {
@@ -692,6 +701,31 @@ mod tests {
 
         assert!(
             KeyBindings::from_explicit(&[spec("Super+Shift+C", "launch_menu", None),]).is_err()
+        );
+    }
+
+    #[test]
+    fn screenshot_action_and_print_key_parse() {
+        // Lesson 41.
+        let bindings = KeyBindings::from_explicit(&[
+            spec("Ctrl+Alt+P", "screenshot", None),
+            spec("Super+Print", "screenshot", None),
+        ])
+        .unwrap();
+        for key in ["Ctrl+Alt+P", "Super+Print"] {
+            assert_eq!(
+                bindings.action_for(Shortcut::parse(key).unwrap()),
+                Some(WorkspaceCommand::Screenshot)
+            );
+        }
+        assert_eq!(
+            Shortcut::parse("Super+Print").unwrap().keysym,
+            keysyms::KEY_Print
+        );
+        assert!(KeyBindings::from_explicit(&[spec("Super+P", "screenshot", Some(1))]).is_err());
+        assert_eq!(
+            KeyBindings::default().action_for(Shortcut::parse("Ctrl+Alt+P").unwrap()),
+            Some(WorkspaceCommand::Screenshot)
         );
     }
 }

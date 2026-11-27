@@ -1,3 +1,24 @@
+//! anwilitectl — command-line client for the Anwilite IPC socket (Lesson 39).
+//!
+//! One-shot commands:
+//!   anwilitectl state
+//!   anwilitectl ping
+//!   anwilitectl workspace <1-10>
+//!   anwilitectl mode <windowed|tiled|grid>
+//!   anwilitectl cycle-mode            (Windowed -> Tiled -> Grid -> Windowed)
+//!   anwilitectl windows               (table of open windows with their ids)
+//!   anwilitectl focus <id>
+//!   anwilitectl close <id>
+//!   anwilitectl reload                (reload config.toml now)
+//!   anwilitectl screenshot            (prints the saved PNG's path)
+//!
+//! Waybar streams (one Waybar JSON line per change; reconnect if Anwilite restarts):
+//!   anwilitectl waybar workspace <1-10>
+//!   anwilitectl waybar mode
+//!   anwilitectl waybar title
+//!
+//! The socket is $ANWILITE_SOCKET, or $XDG_RUNTIME_DIR/anwilite-octlitch-0.sock.
+
 use serde::Deserialize;
 use serde_json::json;
 use std::env;
@@ -24,6 +45,14 @@ struct State {
     focused: Option<Focused>,
     workspaces: Vec<Workspace>,
     windows: Vec<WindowInfo>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Reply {
+    ok: bool,
+    path: Option<String>,
+    error: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -71,6 +100,7 @@ fn main() -> ExitCode {
         ["focus", id] => one_shot(&format!("focus {id}")),
         ["close", id] => one_shot(&format!("close {id}")),
         ["reload"] => one_shot("reload"),
+        ["screenshot"] => screenshot(),
         ["waybar", "workspace", number] => match number.parse::<usize>() {
             Ok(number) if (1..=10).contains(&number) => waybar(View::Workspace(number)),
             _ => usage(),
@@ -83,7 +113,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: anwilitectl state | ping | workspace <1-10> | mode <windowed|tiled|grid> | cycle-mode\n       anwilitectl windows | focus <id> | close <id> | reload\n       anwilitectl waybar workspace <1-10> | waybar mode | waybar title"
+        "usage: anwilitectl state | ping | workspace <1-10> | mode <windowed|tiled|grid> | cycle-mode\n       anwilitectl windows | focus <id> | close <id> | reload | screenshot\n       anwilitectl waybar workspace <1-10> | waybar mode | waybar title"
     );
     ExitCode::from(2)
 }
@@ -141,6 +171,42 @@ fn fetch_state() -> Option<State> {
         eprintln!("anwilitectl: unexpected reply from Anwilite");
     }
     state
+}
+
+/// Take a screenshot and print where it was saved (handy for scripts:
+/// `xdg-open "$(anwilitectl screenshot)"`).
+fn screenshot() -> ExitCode {
+    let reply = match request("screenshot") {
+        Ok(reply) => reply,
+        Err(error) => {
+            eprintln!("anwilitectl: cannot reach Anwilite: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let parsed = reply
+        .lines()
+        .find_map(|line| serde_json::from_str::<Reply>(line).ok());
+    match parsed {
+        Some(Reply {
+            ok: true,
+            path: Some(path),
+            ..
+        }) => {
+            println!("{path}");
+            ExitCode::SUCCESS
+        }
+        Some(Reply { error, .. }) => {
+            eprintln!(
+                "anwilitectl: screenshot failed: {}",
+                error.as_deref().unwrap_or("unknown error")
+            );
+            ExitCode::FAILURE
+        }
+        None => {
+            eprintln!("anwilitectl: unexpected reply from Anwilite: {reply}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn list_windows() -> ExitCode {
